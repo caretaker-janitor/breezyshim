@@ -100,9 +100,7 @@ pub fn check_clean_tree(
         let check_clean_tree = workspace_m.getattr("check_clean_tree")?;
         let local_tree: Py<PyAny> = local_tree.to_object(py).clone_ref(py);
         let basis_tree: Py<PyAny> = basis_tree.to_object(py).clone_ref(py);
-        // Breezy uses forward slashes internally, even on Windows
-        let subpath_str = subpath.to_string_lossy().replace('\\', "/");
-        check_clean_tree.call1((local_tree, basis_tree, subpath_str))?;
+        check_clean_tree.call1((local_tree, basis_tree, subpath.as_os_str()))?;
         Ok(())
     });
 
