@@ -1,15 +1,18 @@
-//! Export a tree to a directory.
+//! Export a tree to a directory or an archive.
 use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::path::Path;
 
-/// Export a tree to a directory.
+/// Export a tree to a directory or an archive.
 ///
 /// # Arguments
 /// * `tree` - Tree to export
-/// * `target` - Target directory path
+/// * `target` - Target directory or archive path
 /// * `subdir` - Optional subdirectory within the tree to export
+/// * `format` - Archive format to write, or `None` to export to a directory.
+///   An archive extracts into a directory named after `target` without its
+///   extension.
 ///
 /// # Returns
 /// Result with empty success value or error
@@ -17,6 +20,7 @@ pub fn export<T: crate::tree::PyTree>(
     tree: &T,
     target: &std::path::Path,
     subdir: Option<&std::path::Path>,
+    format: Option<ArchiveFormat>,
 ) -> Result<(), crate::error::Error> {
     Python::attach(|py| {
         let m = py.import("breezy.export").unwrap();
@@ -30,7 +34,7 @@ pub fn export<T: crate::tree::PyTree>(
             (
                 tree.to_object(py),
                 target.to_string_lossy().to_string(),
-                "dir",
+                format.map_or("dir", |f| f.as_str()),
                 py.None(),
             ),
             Some(&kwargs),
@@ -39,7 +43,7 @@ pub fn export<T: crate::tree::PyTree>(
     })
 }
 
-/// Archive format for [`archive`].
+/// Archive format for [`archive`] and [`export`].
 #[derive(Debug, Clone, Copy)]
 pub enum ArchiveFormat {
     /// gzip-compressed tar (`.tar.gz` / `.tgz`)
@@ -125,7 +129,7 @@ mod tests {
 
         let target_tmp = tempfile::tempdir().unwrap();
         let target_dir = target_tmp.path().join("export_target");
-        let result = export(&tree, &target_dir, None);
+        let result = export(&tree, &target_dir, None, None);
         assert!(result.is_ok());
         std::mem::drop(env);
     }
@@ -147,7 +151,7 @@ mod tests {
         let target_dir = target_tmp.path().join("export_subdir");
 
         // Test with None subdir to simplify the test
-        let result = export(&tree, &target_dir, None);
+        let result = export(&tree, &target_dir, None, None);
         assert!(result.is_ok());
         std::mem::drop(env);
     }
@@ -163,8 +167,44 @@ mod tests {
         let target_tmp = tempfile::tempdir().unwrap();
         let target_dir = target_tmp.path().join("export_empty");
         let subdir = Path::new("");
-        let result = export(&tree, &target_dir, Some(subdir));
+        let result = export(&tree, &target_dir, Some(subdir), None);
         assert!(result.is_ok());
+        std::mem::drop(env);
+    }
+
+    #[serial]
+    #[test]
+    fn test_export_tgz() {
+        let env = crate::testing::TestEnv::new();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let wt = create_standalone_workingtree(tmp_dir.path(), "2a").unwrap();
+        std::fs::create_dir(tmp_dir.path().join("sub")).unwrap();
+        std::fs::write(tmp_dir.path().join("sub/file.txt"), "content").unwrap();
+        wt.add(&[Path::new("sub"), Path::new("sub/file.txt")])
+            .unwrap();
+        wt.build_commit().message("Add file").commit().unwrap();
+        let tree = wt.basis_tree().unwrap();
+
+        let target_tmp = tempfile::tempdir().unwrap();
+        let target = target_tmp.path().join("dist.tar.gz");
+        export(
+            &tree,
+            &target,
+            Some(Path::new("sub")),
+            Some(ArchiveFormat::Tgz),
+        )
+        .unwrap();
+
+        let names: Vec<String> = Python::attach(|py| {
+            let tarball = py
+                .import("tarfile")?
+                .call_method1("open", (target.to_string_lossy().to_string(), "r:gz"))?;
+            let names = tarball.call_method0("getnames")?.extract();
+            tarball.call_method0("close")?;
+            names
+        })
+        .unwrap();
+        assert_eq!(names, vec!["dist/file.txt"]);
         std::mem::drop(env);
     }
 }
