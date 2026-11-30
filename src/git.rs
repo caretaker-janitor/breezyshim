@@ -65,16 +65,24 @@ impl crate::controldir::PyProber for RemoteGitProber {
 pub struct LocalGitProber(Py<PyAny>);
 
 impl LocalGitProber {
-    /// Create a new LocalGitProber.
-    pub fn new() -> Self {
+    /// Create a new LocalGitProber, returning None if the Git plugin is not available.
+    pub fn new() -> Option<Self> {
         Python::attach(|py| {
-            let m = py
-                .import("breezy.git")
-                .expect("Failed to import breezy.git");
+            let m = match py.import("breezy.git") {
+                Ok(m) => m,
+                Err(e) => {
+                    if e.is_instance_of::<PyModuleNotFoundError>(py) {
+                        return None;
+                    } else {
+                        e.print_and_set_sys_last_vars(py);
+                        panic!("Failed to import breezy.git");
+                    }
+                }
+            };
             let prober = m
                 .getattr("LocalGitProber")
                 .expect("Failed to get LocalGitProber");
-            Self(prober.unbind())
+            Some(Self(prober.unbind()))
         })
     }
 }
@@ -248,7 +256,10 @@ mod tests {
             crate::controldir::create_standalone_workingtree(&path, format).unwrap();
             let url = url::Url::from_directory_path(&path).unwrap();
             let transport = crate::transport::get_transport(&url, None).unwrap();
-            crate::controldir::open_from_transport(&transport, Some(&[&LocalGitProber::new()]))
+            crate::controldir::open_from_transport(
+                &transport,
+                Some(&[&LocalGitProber::new().unwrap()]),
+            )
         };
         assert!(open("git").is_ok());
         assert!(matches!(

@@ -147,13 +147,25 @@ pub struct BzrProber(Py<PyAny>);
 
 impl BzrProber {
     /// Create a new BzrProber.
-    pub fn new() -> Self {
+    ///
+    /// # Returns
+    ///
+    /// Some(BzrProber) if Bazaar is available, None otherwise.
+    pub fn new() -> Option<Self> {
         Python::attach(|py| {
-            let m = py
-                .import("breezy.bzr")
-                .expect("Failed to import breezy.bzr");
+            let m = match py.import("breezy.bzr") {
+                Ok(m) => m,
+                Err(e) => {
+                    if e.is_instance_of::<PyModuleNotFoundError>(py) {
+                        return None;
+                    } else {
+                        e.print_and_set_sys_last_vars(py);
+                        panic!("Failed to import breezy.bzr");
+                    }
+                }
+            };
             let prober = m.getattr("BzrProber").expect("Failed to get BzrProber");
-            Self(prober.unbind())
+            Some(Self(prober.unbind()))
         })
     }
 }
@@ -199,7 +211,7 @@ fn test_bzr_prober() {
         crate::controldir::create_standalone_workingtree(&path, format).unwrap();
         let url = url::Url::from_directory_path(&path).unwrap();
         let transport = crate::transport::get_transport(&url, None).unwrap();
-        crate::controldir::open_from_transport(&transport, Some(&[&BzrProber::new()]))
+        crate::controldir::open_from_transport(&transport, Some(&[&BzrProber::new().unwrap()]))
     };
     assert!(open("2a").is_ok());
     assert!(matches!(
