@@ -74,16 +74,29 @@ impl crate::controldir::PyProber for SmartHgProber {
 pub struct LocalHgProber(Py<PyAny>);
 
 impl LocalHgProber {
-    /// Create a new LocalHgProber.
-    pub fn new() -> Self {
+    /// Create a new LocalHgProber instance.
+    ///
+    /// # Returns
+    ///
+    /// Some(LocalHgProber) if the Mercurial plugin is installed,
+    /// None otherwise.
+    pub fn new() -> Option<Self> {
         Python::attach(|py| {
-            let m = py
-                .import("breezy.plugins.hg")
-                .expect("Failed to import breezy.plugins.hg");
+            let m = match py.import("breezy.plugins.hg") {
+                Ok(m) => m,
+                Err(e) => {
+                    if e.is_instance_of::<PyModuleNotFoundError>(py) {
+                        return None;
+                    } else {
+                        e.print_and_set_sys_last_vars(py);
+                        panic!("Failed to import breezy.plugins.hg");
+                    }
+                }
+            };
             let prober = m
                 .getattr("LocalHgProber")
                 .expect("Failed to get LocalHgProber");
-            Self(prober.unbind())
+            Some(Self(prober.unbind()))
         })
     }
 }
@@ -132,8 +145,12 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let url = url::Url::from_directory_path(td.path()).unwrap();
         let transport = crate::transport::get_transport(&url, None).unwrap();
-        let open =
-            || crate::controldir::open_from_transport(&transport, Some(&[&LocalHgProber::new()]));
+        let open = || {
+            crate::controldir::open_from_transport(
+                &transport,
+                Some(&[&LocalHgProber::new().unwrap()]),
+            )
+        };
         assert!(matches!(
             open(),
             Err(crate::error::Error::NotBranchError(..))
