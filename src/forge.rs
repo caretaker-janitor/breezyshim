@@ -1707,6 +1707,10 @@ pub fn determine_title(description: &str) -> Result<String, String> {
 }
 
 /// Returns an iterator over all available forge instances.
+///
+/// Panics on any Python error, such as a forge kind that fails to load or
+/// to list its instances. See [`iter_forge_instances_by_kind`] to get the
+/// error for each kind instead.
 pub fn iter_forge_instances() -> impl Iterator<Item = Forge> {
     let ret = Python::attach(|py| {
         let m = py.import("breezy.forge").unwrap();
@@ -1719,6 +1723,45 @@ pub fn iter_forge_instances() -> impl Iterator<Item = Forge> {
             .collect::<Vec<_>>()
     });
     ret.into_iter()
+}
+
+/// Returns the instances of each registered forge kind, one kind at a time.
+///
+/// Each item is the name of a kind in breezy's forge registry with either
+/// its instances or the error raised while loading the kind or listing its
+/// instances. A kind that fails does not hide the others. If a kind raises
+/// part way through, the instances it already yielded are dropped. Fails
+/// only if the registry itself cannot be read.
+pub fn iter_forge_instances_by_kind(
+) -> Result<impl Iterator<Item = (String, Result<Vec<Forge>, Error>)>, Error> {
+    let kinds = Python::attach(|py| -> Result<_, Error> {
+        let forges = py.import("breezy.forge")?.getattr("forges")?;
+        forge_instances_by_kind(&forges)
+    })?;
+    Ok(kinds.into_iter())
+}
+
+/// The name of a forge kind with its instances or the error it raised.
+type ForgeKind = (String, Result<Vec<Forge>, Error>);
+
+fn forge_instances_by_kind(registry: &Bound<PyAny>) -> Result<Vec<ForgeKind>, Error> {
+    let names: Vec<String> = registry.call_method0("keys")?.extract()?;
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let instances = forge_kind_instances(registry, &name);
+            (name, instances)
+        })
+        .collect())
+}
+
+fn forge_kind_instances(registry: &Bound<PyAny>, name: &str) -> Result<Vec<Forge>, Error> {
+    registry
+        .call_method1("get", (name,))?
+        .call_method0("iter_instances")?
+        .try_iter()?
+        .map(|i| Ok(Forge(i?.unbind())))
+        .collect()
 }
 
 /// Creates a new project on a forge with the given name and optional summary.
@@ -1793,6 +1836,37 @@ class FakeForge:
         self.calls.append(("iter_proposals_in_my_projects", status))
         self.calls.append(("exclude", ",".join(exclude)))
         return iter([])
+
+
+class TwoInstances:
+    @classmethod
+    def iter_instances(cls):
+        yield FakeForge()
+        yield FakeForge()
+
+
+class RaisesBeforeFirst:
+    @classmethod
+    def iter_instances(cls):
+        raise TypeError("takes 1 positional argument but 3 were given")
+
+
+class RaisesAfterFirst:
+    @classmethod
+    def iter_instances(cls):
+        yield FakeForge()
+        raise RuntimeError("bad credentials")
+
+
+def forge_registry():
+    from breezy.registry import Registry
+
+    registry = Registry()
+    registry.register("two", TwoInstances)
+    registry.register("before", RaisesBeforeFirst)
+    registry.register("after", RaisesAfterFirst)
+    registry.register_lazy("missing", "breezyshim_no_such_module", "Forge")
+    return registry
 
 
 class BrokenForge:
@@ -2339,6 +2413,30 @@ class BrokenProposal:
         let mp = MergeProposal::from(Python::attach(|py| fake(py, "FakeProposal")));
         assert_eq!(mp.get_source_project().unwrap(), Some("me/one".to_string()));
         assert_eq!(mp.get_target_project().unwrap(), None);
+    }
+
+    #[test]
+    fn test_forge_instances_by_kind() {
+        use pyo3::exceptions::{PyImportError, PyRuntimeError, PyTypeError};
+        Python::attach(|py| {
+            let registry = fake(py, "forge_registry");
+            let kinds = super::forge_instances_by_kind(registry.bind(py)).unwrap();
+            let names: Vec<&str> = kinds.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, vec!["after", "before", "missing", "two"]);
+            assert!(matches!(
+                &kinds[0].1,
+                Err(Error::Other(e)) if e.is_instance_of::<PyRuntimeError>(py)
+            ));
+            assert!(matches!(
+                &kinds[1].1,
+                Err(Error::Other(e)) if e.is_instance_of::<PyTypeError>(py)
+            ));
+            assert!(matches!(
+                &kinds[2].1,
+                Err(Error::Other(e)) if e.is_instance_of::<PyImportError>(py)
+            ));
+            assert_eq!(kinds[3].1.as_ref().unwrap().len(), 2);
+        });
     }
 
     #[test]
