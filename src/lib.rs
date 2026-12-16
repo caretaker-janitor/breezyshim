@@ -41,6 +41,7 @@ pub mod foreign;
 pub mod forge;
 pub mod fossil;
 pub mod git;
+pub mod gitea;
 pub mod github;
 pub mod gitlab;
 pub mod gpg;
