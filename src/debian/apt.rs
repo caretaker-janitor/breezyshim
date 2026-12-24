@@ -2,7 +2,7 @@
 use crate::error::Error;
 use debian_control::apt::{Package, Source};
 use debversion::Version;
-use pyo3::exceptions::{PyModuleNotFoundError, PyStopIteration};
+use pyo3::exceptions::PyModuleNotFoundError;
 use pyo3::intern;
 use pyo3::prelude::*;
 
@@ -12,41 +12,45 @@ lazy_static::lazy_static! {
     static ref apt_mutex: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
 
-struct SourceIterator(Py<PyAny>);
-
-impl Iterator for SourceIterator {
-    type Item = Source;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let _mutex = apt_mutex.lock().unwrap();
-        Python::attach(|py| {
-            let next = self.0.call_method0(py, "__next__");
-            match next {
-                Ok(next) => Some(next.extract(py).unwrap()),
-                Err(e) if e.is_instance_of::<PyStopIteration>(py) => None,
-                Err(e) if e.is_instance_of::<NoAptSources>(py) => None,
-                Err(e) => panic!("error iterating: {:?}", e),
-            }
-        })
-    }
+/// Run `f` with `apt` entered, as a Python `with apt:` block would.
+///
+/// breezy-debian functions such as `check_up_to_date` enter the apt object
+/// they are given, and a `RemoteApt` can not be entered twice, so it is only
+/// entered for one call at a time.
+fn with_entered<'py, R>(
+    apt: &Bound<'py, PyAny>,
+    f: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<R>,
+) -> PyResult<R> {
+    let py = apt.py();
+    apt.call_method0(intern!(py, "__enter__"))?;
+    let result = f(apt);
+    let exc_info = match &result {
+        Ok(_) => (py.None(), py.None(), py.None()),
+        Err(e) => (
+            e.get_type(py).into_any().unbind(),
+            e.value(py).clone().into_any().unbind(),
+            e.traceback(py)
+                .map_or(py.None(), |tb| tb.into_any().unbind()),
+        ),
+    };
+    apt.call_method1(intern!(py, "__exit__"), exc_info)?;
+    result
 }
 
-struct PackageIterator(Py<PyAny>);
-
-impl Iterator for PackageIterator {
-    type Item = Package;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let _mutex = apt_mutex.lock().unwrap();
-        Python::attach(|py| {
-            let next = self.0.call_method0(py, "__next__");
-            match next {
-                Ok(next) => Some(next.extract(py).unwrap()),
-                Err(e) if e.is_instance_of::<PyStopIteration>(py) => None,
-                Err(e) => panic!("error iterating: {:?}", e),
-            }
-        })
+/// Collect what a Python iterator yields, stopping at `NoAptSources`.
+fn collect<T>(iter: Bound<'_, PyAny>) -> PyResult<Vec<T>>
+where
+    T: for<'a, 'py> FromPyObject<'a, 'py>,
+{
+    let mut items = Vec::new();
+    for item in iter.try_iter()? {
+        match item {
+            Ok(item) => items.push(item.extract().map_err(Into::into)?),
+            Err(e) if e.is_instance_of::<NoAptSources>(iter.py()) => break,
+            Err(e) => return Err(e),
+        }
     }
+    Ok(items)
 }
 
 /// Interface for interacting with APT repositories.
@@ -82,16 +86,17 @@ pub trait Apt {
     ) -> Result<(), Error> {
         let _mutex = apt_mutex.lock().unwrap();
         Python::attach(|py| {
-            let apt = self.as_pyobject();
-            apt.call_method1(
-                py,
-                "retrieve_orig",
-                (
-                    source_name,
-                    target_directory.to_string_lossy().to_string(),
-                    orig_version.map(|v| v.to_string()),
-                ),
-            )?;
+            with_entered(self.as_pyobject().bind(py), |apt| {
+                apt.call_method1(
+                    "retrieve_orig",
+                    (
+                        source_name,
+                        target_directory.to_string_lossy().to_string(),
+                        orig_version.map(|v| v.to_string()),
+                    ),
+                )?;
+                Ok(())
+            })?;
             Ok(())
         })
     }
@@ -113,16 +118,17 @@ pub trait Apt {
     ) -> Result<(), Error> {
         let _mutex = apt_mutex.lock().unwrap();
         Python::attach(|py| {
-            let apt = self.as_pyobject();
-            apt.call_method1(
-                py,
-                "retrieve_source",
-                (
-                    source_name,
-                    target_directory.to_string_lossy().to_string(),
-                    source_version.map(|v| v.to_string()),
-                ),
-            )?;
+            with_entered(self.as_pyobject().bind(py), |apt| {
+                apt.call_method1(
+                    "retrieve_source",
+                    (
+                        source_name,
+                        target_directory.to_string_lossy().to_string(),
+                        source_version.map(|v| v.to_string()),
+                    ),
+                )?;
+                Ok(())
+            })?;
             Ok(())
         })
     }
@@ -131,9 +137,10 @@ pub trait Apt {
     fn iter_sources(&self) -> Box<dyn Iterator<Item = Source>> {
         let _mutex = apt_mutex.lock().unwrap();
         Python::attach(|py| {
-            let apt = self.as_pyobject();
-            let iter = apt.call_method0(py, "iter_sources").unwrap();
-            Box::new(SourceIterator(iter))
+            let items = with_entered(self.as_pyobject().bind(py), |apt| {
+                collect(apt.call_method0("iter_sources")?)
+            });
+            Box::new(items.unwrap().into_iter())
         })
     }
 
@@ -141,9 +148,10 @@ pub trait Apt {
     fn iter_binaries(&self) -> Box<dyn Iterator<Item = Package>> {
         let _mutex = apt_mutex.lock().unwrap();
         Python::attach(|py| {
-            let apt = self.as_pyobject();
-            let iter = apt.call_method0(py, "iter_binaries").unwrap();
-            Box::new(PackageIterator(iter))
+            let items = with_entered(self.as_pyobject().bind(py), |apt| {
+                collect(apt.call_method0("iter_binaries")?)
+            });
+            Box::new(items.unwrap().into_iter())
         })
     }
 
@@ -151,11 +159,10 @@ pub trait Apt {
     fn iter_source_by_name(&self, name: &str) -> Box<dyn Iterator<Item = Source>> {
         let _mutex = apt_mutex.lock().unwrap();
         Python::attach(|py| {
-            let apt = self.as_pyobject();
-            let iter = apt
-                .call_method1(py, "iter_source_by_name", (name,))
-                .unwrap();
-            Box::new(SourceIterator(iter))
+            let items = with_entered(self.as_pyobject().bind(py), |apt| {
+                collect(apt.call_method1("iter_source_by_name", (name,))?)
+            });
+            Box::new(items.unwrap().into_iter())
         })
     }
 
@@ -163,11 +170,10 @@ pub trait Apt {
     fn iter_binary_by_name(&self, name: &str) -> Box<dyn Iterator<Item = Package>> {
         let _mutex = apt_mutex.lock().unwrap();
         Python::attach(|py| {
-            let apt = self.as_pyobject();
-            let iter = apt
-                .call_method1(py, "iter_binary_by_name", (name,))
-                .unwrap();
-            Box::new(PackageIterator(iter))
+            let items = with_entered(self.as_pyobject().bind(py), |apt| {
+                collect(apt.call_method1("iter_binary_by_name", (name,))?)
+            });
+            Box::new(items.unwrap().into_iter())
         })
     }
 }
@@ -216,8 +222,6 @@ impl LocalApt {
             };
             let apt = m.getattr("LocalApt")?;
             let apt = apt.call1((rootdir.map(|p| p.to_string_lossy().to_string()),))?;
-
-            apt.call_method0(intern!(py, "__enter__"))?;
             Ok(Self(apt.into()))
         })
     }
@@ -226,20 +230,6 @@ impl LocalApt {
 impl Default for LocalApt {
     fn default() -> Self {
         LocalApt::new(None).expect("Failed to create LocalApt instance")
-    }
-}
-
-impl Drop for LocalApt {
-    fn drop(&mut self) {
-        Python::attach(|py| {
-            self.0
-                .call_method1(
-                    py,
-                    intern!(py, "__exit__"),
-                    (py.None(), py.None(), py.None()),
-                )
-                .unwrap();
-        });
     }
 }
 
@@ -294,7 +284,6 @@ impl RemoteApt {
                 components,
                 key_path.map(|p| p.to_string_lossy().to_string()),
             ))?;
-            apt.call_method0(intern!(py, "__enter__"))?;
             Ok(Self(apt.into()))
         })
     }
@@ -325,7 +314,6 @@ impl RemoteApt {
                 "from_string",
                 (text, key_path.map(|p| p.to_string_lossy().to_string())),
             )?;
-            apt.call_method0(intern!(py, "__enter__"))?;
             Ok(Self(apt.into()))
         })
     }
@@ -334,20 +322,6 @@ impl RemoteApt {
 impl Apt for RemoteApt {
     fn as_pyobject(&self) -> &Py<PyAny> {
         &self.0
-    }
-}
-
-impl Drop for RemoteApt {
-    fn drop(&mut self) {
-        Python::attach(|py| {
-            self.0
-                .call_method1(
-                    py,
-                    intern!(py, "__exit__"),
-                    (py.None(), py.None(), py.None()),
-                )
-                .unwrap();
-        });
     }
 }
 

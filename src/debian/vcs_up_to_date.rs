@@ -93,3 +93,61 @@ pub fn check_up_to_date(
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::debian::apt::RemoteApt;
+    use crate::debian::tests::{setup, CHANGELOG};
+    use crate::tree::MutableTree;
+    use std::path::Path;
+
+    #[test]
+    #[serial_test::serial]
+    fn test_check_up_to_date_remote_apt() {
+        let Some((env, wt)) = setup() else { return };
+        std::fs::create_dir(env.working_dir.join("debian")).unwrap();
+        std::fs::write(env.working_dir.join("debian/changelog"), CHANGELOG).unwrap();
+        wt.add(&[Path::new("debian"), Path::new("debian/changelog")])
+            .unwrap();
+
+        // A file:// repository with foo 1.0, its indexes listed in Release.
+        let arch: String = Python::attach(|py| {
+            let apt_pkg = py.import("apt_pkg")?;
+            apt_pkg.call_method0("init")?;
+            apt_pkg
+                .call_method0("get_architectures")?
+                .get_item(0)?
+                .extract()
+        })
+        .unwrap();
+        let repo = env.temp_dir.path().join("repo");
+        let mut release = format!("Suite: sid\nComponents: main\nArchitectures: {arch}\nSHA256:\n");
+        for (index, content, sha256) in [
+            (
+                format!("main/binary-{arch}/Packages"),
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "main/source/Sources".to_string(),
+                "Package: foo\nVersion: 1.0\n",
+                "58d78f21ebcded90d2e20cf81eb98622b95f19e577893a2acc109df9b5e6128b",
+            ),
+        ] {
+            let path = repo.join("dists/sid").join(&index);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            release.push_str(&format!(" {sha256} {} {index}\n", content.len()));
+        }
+        std::fs::write(repo.join("dists/sid/Release"), release).unwrap();
+
+        let apt =
+            RemoteApt::from_string(&format!("file://{} sid main", repo.display()), None).unwrap();
+        assert!(matches!(
+            check_up_to_date(&wt, Path::new(""), &apt),
+            Ok(UpToDateStatus::UpToDate)
+        ));
+        assert_eq!(apt.iter_source_by_name("foo").count(), 1);
+    }
+}
