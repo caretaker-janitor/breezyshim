@@ -173,6 +173,7 @@ import_exception!(breezy.commit, PointlessCommit);
 import_exception!(breezy.errors, NoWhoami);
 import_exception!(breezy.errors, NoSuchTag);
 import_exception!(breezy.errors, TagAlreadyExists);
+import_exception!(breezy.errors, UnableEncodePath);
 import_exception!(breezy.forge, ForgeLoginRequired);
 import_exception!(breezy.forge, UnsupportedForge);
 import_exception!(breezy.forge, MergeProposalExists);
@@ -273,6 +274,9 @@ pub enum Error {
     NoSuchTag(String),
     /// The specified tag already exists.
     TagAlreadyExists(String),
+    /// A path cannot be encoded in the user encoding. Holds the path, the
+    /// kind of path and the user encoding.
+    UnableEncodePath(std::path::PathBuf, String, String),
     /// A socket error occurred, with an optional detail string.
     Socket(std::io::Error, Option<String>),
     /// Login to the forge is required.
@@ -441,6 +445,13 @@ impl std::fmt::Display for Error {
 
             Self::NoSuchTag(tag) => write!(f, "No such tag: {}", tag),
             Self::TagAlreadyExists(tag) => write!(f, "Tag already exists: {}", tag),
+            Self::UnableEncodePath(path, kind, encoding) => write!(
+                f,
+                "Unable to encode {} path {} in user encoding {}",
+                kind,
+                path.display(),
+                encoding
+            ),
             Self::Socket(e, Some(detail)) => write!(f, "socket error: {} ({})", e, detail),
             Self::Socket(e, None) => write!(f, "socket error: {}", e),
             Self::ForgeLoginRequired => write!(f, "Forge login required"),
@@ -657,6 +668,14 @@ impl From<PyErr> for Error {
                 Error::NoSuchTag(value.getattr("tag_name").unwrap().extract().unwrap())
             } else if err.is_instance_of::<TagAlreadyExists>(py) {
                 Error::TagAlreadyExists(value.getattr("tag_name").unwrap().extract().unwrap())
+            } else if err.is_instance_of::<UnableEncodePath>(py) {
+                Error::UnableEncodePath(
+                    std::path::PathBuf::from(
+                        value.getattr("path").unwrap().extract::<String>().unwrap(),
+                    ),
+                    value.getattr("kind").unwrap().extract().unwrap(),
+                    value.getattr("user_encoding").unwrap().extract().unwrap(),
+                )
             } else if err.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) {
                 // TimeoutError is an OSError, so it has to come first
                 Error::Timeout
@@ -982,6 +1001,9 @@ impl From<Error> for PyErr {
             Error::NoWhoami => NoWhoami::new_err(()),
             Error::NoSuchTag(tag) => NoSuchTag::new_err((tag,)),
             Error::TagAlreadyExists(tag) => TagAlreadyExists::new_err((tag,)),
+            Error::UnableEncodePath(path, kind, _encoding) => {
+                UnableEncodePath::new_err((path.to_string_lossy().to_string(), kind))
+            }
             Error::Socket(e, detail) => {
                 pyo3::import_exception!(socket, error);
                 match e.raw_os_error() {
@@ -1464,6 +1486,18 @@ fn test_error_tagalreadyexists() {
     Python::attach(|py| {
         assert!(p.is_instance_of::<TagAlreadyExists>(py));
     });
+}
+
+#[test]
+fn test_unable_encode_path_from_python() {
+    let err = UnableEncodePath::new_err(("tests/\u{a9}_test.txt", "file"));
+    match Error::from(err) {
+        Error::UnableEncodePath(path, kind, _) => {
+            assert_eq!(path, std::path::Path::new("tests/\u{a9}_test.txt"));
+            assert_eq!(kind, "file");
+        }
+        e => panic!("Expected UnableEncodePath, got {:?}", e),
+    }
 }
 
 #[test]
